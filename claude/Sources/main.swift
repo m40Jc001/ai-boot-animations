@@ -1313,21 +1313,24 @@ struct Release {
     let tag: String
     let version: [Int]
     let assetURL: URL
+    let assetSize: Int
 }
 
 enum Updater {
     static let repo = "wynneceles/ai-boot-animations"
-    static let assetName = "ClaudeBootAnimation.zip"
+    static let appName = "ClaudeBootAnimation"
+    static let tagPrefix = "v"   // Claude 版的 tag 是 v1.3.0；其他版本是 gpt-v1.3.0、aio-v1.0.0 这类，不算
+    static let assetName = appName + ".zip"
     static let launchLabel = "io.github.celestewynne0506-pixel.claude-boot-animation"
     static let lastCheckKey = "lastUpdateCheckAt"
     static let resumeLoopKey = "resumeLoopAfterUpdate"   // 更新重启前背景正在显示的时间，重启后直接接回循环背景
     static let resumeLoopValidFor: TimeInterval = 60   // 只认这么久以内的标记，免得残留的标记在下次登录时冒出背景
     static let checkInterval: TimeInterval = 24 * 3600
     static let pollInterval: TimeInterval = 3600
-    static let workDirPrefix = ".ClaudeBootAnimation-update-"
+    static let workDirPrefix = "." + appName + "-update-"
 
     static var installedApp: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/ClaudeBootAnimation.app")
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/\(appName).app")
     }
     static var launchAgent: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(launchLabel).plist")
@@ -1367,10 +1370,9 @@ enum Updater {
         let numbers = parts.compactMap { Int($0) }
         return numbers.count == 3 ? numbers : nil
     }
-    /// Claude 版的 tag 是 v1.3.0；其他版本是 gpt-v1.3.0、aio-v1.0.0 这类，不算
-    static func claudeVersion(tag: String) -> [Int]? {
-        guard tag.hasPrefix("v") else { return nil }
-        return parseVersion(String(tag.dropFirst()))
+    static func releaseVersion(tag: String) -> [Int]? {
+        guard tag.hasPrefix(tagPrefix) else { return nil }
+        return parseVersion(String(tag.dropFirst(tagPrefix.count)))
     }
     static func isNewer(_ a: [Int], than b: [Int]) -> Bool { b.lexicographicallyPrecedes(a) }
 
@@ -1383,13 +1385,14 @@ enum Updater {
     private struct GitHubAsset: Decodable {
         let name: String
         let browserDownloadUrl: URL
+        let size: Int
     }
 
     /// 仓库里 Claude 版版本号最大的正式发布（不看草稿和预发布）
     static func latestRelease() async throws -> Release {
         var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=100")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("ClaudeBootAnimation", forHTTPHeaderField: "User-Agent")
+        req.setValue(appName, forHTTPHeaderField: "User-Agent")
         req.cachePolicy = .reloadIgnoringLocalCacheData   // GitHub 回应带 max-age=60，不跳过缓存的话刚发布的版本要等一分钟才看得到
         req.timeoutInterval = 30
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -1398,10 +1401,10 @@ enum Updater {
         let dec = JSONDecoder(); dec.keyDecodingStrategy = .convertFromSnakeCase
         let candidates = try dec.decode([GitHubRelease].self, from: data)
             .filter { !$0.draft && !$0.prerelease }
-            .compactMap { r in claudeVersion(tag: r.tagName).map { (r, $0) } }
+            .compactMap { r in releaseVersion(tag: r.tagName).map { (r, $0) } }
         guard let (r, version) = candidates.max(by: { $0.1.lexicographicallyPrecedes($1.1) }) else { throw UpdateError.noRelease }
         guard let asset = r.assets.first(where: { $0.name == assetName }) else { throw UpdateError.noAsset(r.tagName) }
-        return Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl)
+        return Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl, assetSize: asset.size)
     }
 
     /// 下载、解压、核对版本号，再整个换掉正在用的 .app。正在运行的这一份不受影响，重新启动后才是新版本
@@ -1421,10 +1424,10 @@ enum Updater {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard code == 200 else { throw UpdateError.http(code) }
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path])
-        let newApp = work.appendingPathComponent("ClaudeBootAnimation/ClaudeBootAnimation.app")
+        let newApp = work.appendingPathComponent("\(appName)/\(appName).app")
         guard let bundle = Bundle(url: newApp), let info = bundle.infoDictionary,
               let v = info["CFBundleShortVersionString"] as? String else {
-            throw UpdateError.badPackage("找不到 ClaudeBootAnimation.app")
+            throw UpdateError.badPackage("找不到 \(appName).app")
         }
         guard parseVersion(v) == release.version else { throw UpdateError.badPackage("里面的版本是 \(v)，和 \(release.tag) 对不上") }
         guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier else {
@@ -1723,7 +1726,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "Claude 开机动画有新版本 \(release.tag)"
-        a.informativeText = "现在的版本是 \(current)。更新会下载约 50MB，装好后马上重新启动这个小程序：不影响 Claude，正在显示的背景会直接回来，不会再放开屏动画。"
+        a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 Claude，正在显示的背景会直接回来，不会再放开屏动画。"
         a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
         if !manual {
             // 自动弹出的提示会抢焦点：回车对应「以后再说」，免得正在别的 App 打字时误按回车就开始更新

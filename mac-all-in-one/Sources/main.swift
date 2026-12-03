@@ -1539,6 +1539,179 @@ final class Controller: NSObject {
     }
 }
 
+// MARK: - 检查更新（看 GitHub Releases 上四合一版的最新版本）
+
+enum UpdateError: LocalizedError {
+    case http(Int)
+    case noRelease
+    case noAsset(String)
+    case badPackage(String)
+    case notInstalled
+    case tool(String, Int32, String)
+    var errorDescription: String? {
+        switch self {
+        case .http(let code): return "GitHub 返回 HTTP \(code)"
+        case .noRelease: return "仓库里找不到四合一版的正式发布"
+        case .noAsset(let tag): return "\(tag) 里没有 \(Updater.assetName)"
+        case .badPackage(let why): return "下载的安装包有问题：\(why)"
+        case .notInstalled: return "现在运行的不是装好的 .app，没法替换"
+        case .tool(let tool, let code, let err): return "\(tool) 失败（\(code)）：\(err)"
+        }
+    }
+}
+
+struct Release {
+    let tag: String
+    let version: [Int]
+    let assetURL: URL
+    let assetSize: Int
+}
+
+enum Updater {
+    static let repo = "wynneceles/ai-boot-animations"
+    static let appName = "AIBootAnimations"
+    static let tagPrefix = "aio-v"   // 四合一版的 tag 是 aio-v1.0.0；单独版是 v1.3.0、gpt-v1.3.0 这类，不算
+    static let assetName = appName + ".zip"
+    static let launchLabel = AppDelegate.label
+    static let lastCheckKey = "lastUpdateCheckAt"
+    static let resumeLoopKey = "resumeLoopAfterUpdate"   // 更新重启前有背景正在显示的时间，重启后直接接回循环背景
+    static let resumeProfilesKey = "resumeLoopProfilesAfterUpdate"
+    static let autoCheckKey = "autoCheckUpdates"
+    static let resumeLoopValidFor: TimeInterval = 60   // 只认这么久以内的标记，免得残留的标记在下次登录时冒出背景
+    static let checkInterval: TimeInterval = 24 * 3600
+    static let pollInterval: TimeInterval = 3600
+    static let workDirPrefix = "." + appName + "-update-"
+
+    static var installedApp: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/\(appName).app")
+    }
+    static var launchAgent: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(launchLabel).plist")
+    }
+    /// 只有 install.sh 装好的那一份（~/Applications 里、有登录项）才更新：别处的副本替换了也用不上，launchd 也重启不了它
+    static var isInstalledCopy: Bool {
+        Bundle.main.bundleURL.standardizedFileURL.path == installedApp.standardizedFileURL.path
+            && FileManager.default.fileExists(atPath: launchAgent.path)
+    }
+
+    /// 上次更新到一半被结束（注销、关机、强制退出）时留下的解压目录
+    static func removeLeftoverWorkDirs() {
+        let fm = FileManager.default
+        let dir = installedApp.deletingLastPathComponent()
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return }
+        for name in names where name.hasPrefix(workDirPrefix) {
+            do {
+                try fm.removeItem(at: dir.appendingPathComponent(name))
+                log("清掉上次没装完的更新目录 \(name)")
+            } catch {
+                log("清不掉上次没装完的更新目录 \(name)：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// 读磁盘上的 Info.plist，不用 Bundle.main 启动时缓存的那份：更新后万一没能重启，这里也已经是新版本，不会再提示同一个版本
+    static var installedVersionString: String? {
+        NSDictionary(contentsOf: Bundle.main.bundleURL.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String
+    }
+
+    /// "1.3.0" → [1, 3, 0]；每段只能是数字、不带正负号和前导零，不是三段就是 nil
+    static func parseVersion(_ s: String) -> [Int]? {
+        let parts = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts.allSatisfy({ p in !p.isEmpty && p.allSatisfy { ("0"..."9").contains($0) } && (p == "0" || p.first != "0") })
+        else { return nil }
+        let numbers = parts.compactMap { Int($0) }
+        return numbers.count == 3 ? numbers : nil
+    }
+    static func releaseVersion(tag: String) -> [Int]? {
+        guard tag.hasPrefix(tagPrefix) else { return nil }
+        return parseVersion(String(tag.dropFirst(tagPrefix.count)))
+    }
+    static func isNewer(_ a: [Int], than b: [Int]) -> Bool { b.lexicographicallyPrecedes(a) }
+
+    private struct GitHubRelease: Decodable {
+        let tagName: String
+        let draft: Bool
+        let prerelease: Bool
+        let assets: [GitHubAsset]
+    }
+    private struct GitHubAsset: Decodable {
+        let name: String
+        let browserDownloadUrl: URL
+        let size: Int
+    }
+
+    /// 仓库里四合一版版本号最大的正式发布（不看草稿和预发布）
+    static func latestRelease() async throws -> Release {
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=100")!)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue(appName, forHTTPHeaderField: "User-Agent")
+        req.cachePolicy = .reloadIgnoringLocalCacheData   // GitHub 回应带 max-age=60，不跳过缓存的话刚发布的版本要等一分钟才看得到
+        req.timeoutInterval = 30
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        guard code == 200 else { throw UpdateError.http(code) }
+        let dec = JSONDecoder(); dec.keyDecodingStrategy = .convertFromSnakeCase
+        let candidates = try dec.decode([GitHubRelease].self, from: data)
+            .filter { !$0.draft && !$0.prerelease }
+            .compactMap { r in releaseVersion(tag: r.tagName).map { (r, $0) } }
+        guard let (r, version) = candidates.max(by: { $0.1.lexicographicallyPrecedes($1.1) }) else { throw UpdateError.noRelease }
+        guard let asset = r.assets.first(where: { $0.name == assetName }) else { throw UpdateError.noAsset(r.tagName) }
+        return Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl, assetSize: asset.size)
+    }
+
+    /// 下载、解压、核对版本号，再整个换掉正在用的 .app。正在运行的这一份不受影响，重新启动后才是新版本
+    static func install(_ release: Release) async throws {
+        guard isInstalledCopy else { throw UpdateError.notInstalled }
+        let dest = installedApp
+        let fm = FileManager.default
+        // 解压到 .app 旁边：和目标在同一个磁盘上，最后一步才能原子替换
+        let work = dest.deletingLastPathComponent().appendingPathComponent(workDirPrefix + UUID().uuidString)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        var req = URLRequest(url: release.assetURL)
+        req.timeoutInterval = 120
+        let (tmp, resp) = try await URLSession.shared.download(for: req)
+        let zip = work.appendingPathComponent(assetName)
+        try fm.moveItem(at: tmp, to: zip)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+        guard code == 200 else { throw UpdateError.http(code) }
+        try run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path])
+        let newApp = work.appendingPathComponent("\(appName)/\(appName).app")
+        guard let bundle = Bundle(url: newApp), let info = bundle.infoDictionary,
+              let v = info["CFBundleShortVersionString"] as? String else {
+            throw UpdateError.badPackage("找不到 \(appName).app")
+        }
+        guard parseVersion(v) == release.version else { throw UpdateError.badPackage("里面的版本是 \(v)，和 \(release.tag) 对不上") }
+        guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier else {
+            throw UpdateError.badPackage("bundle id 是 \(bundle.bundleIdentifier ?? "空的")，不是这个小程序")
+        }
+        guard let exe = bundle.executableURL, fm.isExecutableFile(atPath: exe.path) else { throw UpdateError.badPackage("缺少可执行文件") }
+        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
+        _ = try fm.replaceItemAt(dest, withItemAt: newApp)
+    }
+
+    /// 交给 launchd 重新启动：它会先结束现在这一份，再按登录项启动新装的版本
+    static func restart() throws {
+        try run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(launchLabel)"])
+    }
+
+    private static func run(_ tool: String, _ args: [String]) throws {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: tool)
+        p.arguments = args
+        let err = Pipe()
+        p.standardError = err
+        try p.run()
+        let errData = err.fileHandleForReading.readDataToEndOfFile()   // 先读完再等结束：输出塞满管道时对方会卡住
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else {
+            let msg = String(data: errData, encoding: .utf8) ?? ""
+            throw UpdateError.tool(tool, p.terminationStatus, msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+}
+
 // MARK: - App：一个菜单栏图标（Claude 的 ✨），一级菜单选应用，二级菜单是那个应用的设置
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -1548,6 +1721,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var topItems: [NSMenuItem] = []
     /// 所有正在播放的动画自己的浮层窗口号（overlay、字幕窗、跳过按钮窗）
     var overlayWindowNumbers: Set<Int> { Set(controllers.compactMap(\.show).flatMap(\.ownWindowNumbers)) }
+    var autoCheckItem: NSMenuItem!
+    var checkUpdateItem: NSMenuItem!
+    var updateTimer: Timer?
+    var updating = false   // 正在检查或下载更新，不重复开始
+    /// 四个应用各有自己的设置文件，这个是整个小程序共用的，放在 UserDefaults
+    var autoCheckUpdates: Bool {
+        get { UserDefaults.standard.bool(forKey: Updater.autoCheckKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Updater.autoCheckKey) }
+    }
 
     /// 菜单栏图标只在四个应用里至少有一个开着（或正在放动画）时出现
     func syncIcon() {
@@ -1568,6 +1750,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func controller(for bundleID: String?) -> Controller? { controllers.first { $0.p.bundleID == bundleID } }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        UserDefaults.standard.register(defaults: [Updater.autoCheckKey: true])
         controllers = Profile.all.map { Controller($0, app: self) }
         let args = CommandLine.arguments
         // 测试用：--preview / --loop-only 配 --profile claude|gpt|antigravity|deepseek，对着已经开着的窗口放一场就退出
@@ -1596,7 +1779,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ws.addObserver(self, selector: #selector(appLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         ws.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         syncIcon()
-        log("常驻启动：" + controllers.map { "\($0.p.menuTitle) 开屏=\($0.config.playIntro) 背景=\($0.config.loopBackground) 静态=\($0.config.staticBackground)" }.joined(separator: "；"))
+        log("常驻启动，版本 \(Updater.installedVersionString ?? "未知")，自动检查更新=\(autoCheckUpdates)：" + controllers.map { "\($0.p.menuTitle) 开屏=\($0.config.playIntro) 背景=\($0.config.loopBackground) 静态=\($0.config.staticBackground)" }.joined(separator: "；"))
+        startUpdateTimer()
+        resumeLoopsAfterUpdate()
         if args.contains("--settings") { openSettings() }
         if args.contains("--show-menu") {   // 测试/截图用：自动弹出菜单
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.statusItem.button?.performClick(nil) }
@@ -1624,6 +1809,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         m.addItem(.separator())
         func add(_ t: String, _ s: Selector) { let i = NSMenuItem(title: t, action: s, keyEquivalent: ""); i.target = self; m.addItem(i) }
+        autoCheckItem = NSMenuItem(title: "自动检查更新提示", action: #selector(toggleAutoCheck), keyEquivalent: "")
+        autoCheckItem.target = self; m.addItem(autoCheckItem)
+        checkUpdateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdateNow), keyEquivalent: "")
+        checkUpdateItem.target = self; m.addItem(checkUpdateItem)
+        m.addItem(.separator())
         add("设置窗口…", #selector(openSettings))
         add("打开设置文件夹…", #selector(openConfig))
         add("卸载 AI 开机动画…", #selector(uninstall))
@@ -1637,12 +1827,155 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 应用开着的后面标个点，一眼看出现在能调哪个
             i.title = c.p.menuTitle + (c.targetRunning ? "  ●" : "")
         }
+        refreshUpdateItems()
+    }
+
+    func refreshUpdateItems() {
+        autoCheckItem.state = autoCheckUpdates ? .on : .off
+        checkUpdateItem.title = updating ? "正在检查更新…" : "检查更新…"
+        checkUpdateItem.isEnabled = !updating
     }
 
     @objc func openConfig() { NSWorkspace.shared.open(Config.dir) }
 
+    @objc func toggleAutoCheck() {
+        autoCheckUpdates.toggle(); refreshUpdateItems(); log("自动检查更新提示 → \(autoCheckUpdates)")
+        autoCheckForUpdate()
+    }
+    @objc func checkForUpdateNow() { checkForUpdate(manual: true) }
+
+    /// 每小时看一次：开着自动检查、而且离上次检查满 24 小时才真的去查。启动 10 秒后先看一次
+    func startUpdateTimer() {
+        if Updater.isInstalledCopy { Updater.removeLeftoverWorkDirs() }
+        let t = Timer(timeInterval: Updater.pollInterval, repeats: true) { [weak self] _ in self?.autoCheckForUpdate() }
+        RunLoop.main.add(t, forMode: .common)
+        updateTimer = t
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.autoCheckForUpdate() }
+    }
+
+    func autoCheckForUpdate() {
+        guard autoCheckUpdates else { return }
+        if let last = UserDefaults.standard.object(forKey: Updater.lastCheckKey) as? Date,
+           Date().timeIntervalSince(last) < Updater.checkInterval { return }
+        checkForUpdate(manual: false)
+    }
+
+    /// 手动检查：结果（包括失败）都弹窗告诉用户。自动检查：失败只记日志、不算查过，下个小时再试
+    func checkForUpdate(manual: Bool) {
+        guard !updating else { return }
+        guard Updater.isInstalledCopy else {
+            log("检查更新：现在运行的不是 ~/Applications 里装好的那一份，跳过")
+            if manual { showAlert("没法在这里更新", "现在运行的不是用安装命令装好的那一份（\(Bundle.main.bundleURL.path)）。请用 README 里的一行安装命令安装或更新。") }
+            return
+        }
+        guard let current = Updater.installedVersionString, let currentVersion = Updater.parseVersion(current) else {
+            log("检查更新：读不到自己的版本号")
+            if manual { showAlert("没法检查更新", "读不到这个小程序自己的版本号。") }
+            return
+        }
+        updating = true; refreshUpdateItems()
+        Task { @MainActor in
+            defer { self.updating = false; self.refreshUpdateItems() }
+            let release: Release
+            do {
+                release = try await Updater.latestRelease()
+            } catch {
+                log("检查更新失败：\(error.localizedDescription)")
+                if manual { self.showAlert("检查更新失败", error.localizedDescription) }
+                return
+            }
+            UserDefaults.standard.set(Date(), forKey: Updater.lastCheckKey)
+            guard Updater.isNewer(release.version, than: currentVersion) else {
+                log("检查更新：已经是最新版本 \(current)（最新发布 \(release.tag)）")
+                if manual { self.showAlert("已经是最新版本", "现在的版本是 \(current)。") }
+                return
+            }
+            log("检查更新：有新版本 \(release.tag)，现在是 \(current)")
+            guard self.askToUpdate(release, current: current, manual: manual) else { return }
+            do {
+                try await Updater.install(release)
+            } catch {
+                log("更新失败：\(error.localizedDescription)")
+                self.showAlert("更新失败", "\(error.localizedDescription)\n\n现在的版本没有被改动。")
+                return
+            }
+            self.restartAfterUpdate(release)
+        }
+    }
+
+    /// 「以后再说」不用另外记：上次检查时间已经是现在，24 小时后才会再提示
+    func askToUpdate(_ release: Release, current: String, manual: Bool) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "AI 开机动画有新版本 \(release.tag)"
+        a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 Claude、ChatGPT 这些应用，正在显示的背景会直接回来，不会再放开屏动画。"
+        a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
+        if !manual {
+            // 自动弹出的提示会抢焦点：回车对应「以后再说」，免得正在别的 App 打字时误按回车就开始更新
+            a.buttons[0].keyEquivalent = ""
+            a.buttons[1].keyEquivalent = "\r"
+            a.showsSuppressionButton = true
+            a.suppressionButton?.title = "不再提示"
+        }
+        let ok = a.runModal() == .alertFirstButtonReturn
+        if a.suppressionButton?.state == .on {
+            autoCheckUpdates = false; refreshUpdateItems()
+            log("用户勾了不再提示：关掉自动检查更新")
+        }
+        log(ok ? "用户选择更新到 \(release.tag)" : "用户选择以后再说")
+        return ok
+    }
+
+    /// 装好后马上重启，不用问：只重启这个小程序，不影响那四个应用；有背景正在显示的话，重启后直接接回循环背景、不放开屏
+    func restartAfterUpdate(_ release: Release) {
+        // 循环背景正在显示才接回；开屏正在放时，照那个应用的「保留循环背景」设定决定
+        let showingControllers = controllers.filter { c in c.show.map { $0.phase == .revealed || ($0.phase == .intro && c.config.loopBackground) } ?? false }
+        let showing = showingControllers.map { $0.p.key }
+        let d = UserDefaults.standard
+        if showing.isEmpty {
+            d.removeObject(forKey: Updater.resumeLoopKey); d.removeObject(forKey: Updater.resumeProfilesKey)
+        } else {
+            d.set(Date(), forKey: Updater.resumeLoopKey); d.set(showing, forKey: Updater.resumeProfilesKey)
+        }
+        d.synchronize()   // 马上就会被 launchd 结束，先确保写进去
+        log("已更新到 \(release.tag)，马上重新启动\(showing.isEmpty ? "" : "，重启后接回 \(showingControllers.map { $0.p.menuTitle }.joined(separator: "、")) 的循环背景")")
+        do {
+            try Updater.restart()
+        } catch {
+            d.removeObject(forKey: Updater.resumeLoopKey); d.removeObject(forKey: Updater.resumeProfilesKey)
+            log("重新启动失败：\(error.localizedDescription)")
+            showAlert("重新启动失败", "\(error.localizedDescription)\n\n新版本已经装好，下次登录时会自动用上。")
+        }
+    }
+
+    func showAlert(_ title: String, _ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = title; a.informativeText = text
+        a.addButton(withTitle: "好")
+        a.runModal()
+    }
+
+    func resumeLoopsAfterUpdate() {
+        let d = UserDefaults.standard
+        let at = d.object(forKey: Updater.resumeLoopKey) as? Date
+        let keys = d.stringArray(forKey: Updater.resumeProfilesKey) ?? []
+        d.removeObject(forKey: Updater.resumeLoopKey); d.removeObject(forKey: Updater.resumeProfilesKey)
+        guard let at else { return }
+        guard Date().timeIntervalSince(at) < Updater.resumeLoopValidFor else {
+            log("更新后接回背景的标记已经过期（\(at)），不接回"); return
+        }
+        for c in controllers where keys.contains(c.p.key) {
+            let resumed = c.startOnCurrentWindow(withIntro: false, exitWhenDone: false)
+            c.log(resumed ? "更新后重新启动：直接接回循环背景" : "更新后重新启动：找不到 \(c.p.appName) 窗口，没有接回循环背景")
+        }
+        syncIcon()
+    }
+
+
     /// 彻底卸载：删登录项、小程序、设置、日志，然后退出。四个应用本身从来没被改过，不用还原。
     @objc func uninstall() {
+        if updating { showAlert("正在检查或下载更新", "等它完成后再卸载。"); return }
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "卸载 AI 开机动画？"
