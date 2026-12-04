@@ -9,6 +9,8 @@
 // This program is free software under the GNU General Public License v3.
 
 import AppKit
+import CryptoKit
+import UserNotifications
 import AVFoundation
 import CoreImage
 
@@ -1487,7 +1489,7 @@ final class Controller: NSObject {
         // 等主窗口出现，最多 30 秒
         let pid = a.processIdentifier, deadline = Date().addingTimeInterval(30)
         waiting?.invalidate()
-        waiting = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             if self.show != nil { timer.invalidate(); self.waiting = nil; return }   // 已经有一场在放（手动开的），不再重复建
             if let t = findTargetWindow(pid: pid, ignoredNumbers: self.app?.overlayWindowNumbers ?? []) {
@@ -1500,6 +1502,8 @@ final class Controller: NSObject {
                 self.log("等不到 \(self.p.appName) 主窗口，放弃这次")
             }
         }
+        RunLoop.main.add(t, forMode: .common)   // 弹窗开着时也要继续等窗口
+        waiting = t
     }
 
     func terminated() {
@@ -1544,15 +1548,17 @@ final class Controller: NSObject {
 enum UpdateError: LocalizedError {
     case http(Int)
     case noRelease
-    case noAsset(String)
+    case noDigest(String)
+    case untrustedURL(String)
     case badPackage(String)
     case notInstalled
     case tool(String, Int32, String)
     var errorDescription: String? {
         switch self {
         case .http(let code): return "GitHub 返回 HTTP \(code)"
-        case .noRelease: return "仓库里找不到四合一版的正式发布"
-        case .noAsset(let tag): return "\(tag) 里没有 \(Updater.assetName)"
+        case .noRelease: return "仓库里找不到带 Mac 安装包的四合一版正式发布"
+        case .noDigest(let tag): return "\(tag) 的 \(Updater.assetName) 没有 sha256，没法核对"
+        case .untrustedURL(let url): return "下载地址不是 GitHub：\(url)"
         case .badPackage(let why): return "下载的安装包有问题：\(why)"
         case .notInstalled: return "现在运行的不是装好的 .app，没法替换"
         case .tool(let tool, let code, let err): return "\(tool) 失败（\(code)）：\(err)"
@@ -1565,6 +1571,20 @@ struct Release {
     let version: [Int]
     let assetURL: URL
     let assetSize: Int
+    let sha256: String
+}
+
+struct GitHubRelease: Decodable {
+    let tagName: String
+    let draft: Bool
+    let prerelease: Bool
+    let assets: [GitHubAsset]
+}
+struct GitHubAsset: Decodable {
+    let name: String
+    let browserDownloadUrl: URL
+    let size: Int
+    let digest: String?
 }
 
 enum Updater {
@@ -1578,8 +1598,11 @@ enum Updater {
     static let resumeProfilesKey = "resumeLoopProfilesAfterUpdate"
     static let autoCheckKey = "autoCheckUpdates"
     static let resumeLoopValidFor: TimeInterval = 60   // 只认这么久以内的标记，免得残留的标记在下次登录时冒出背景
+    static let updatedToKey = "updatedToRelease"
     static let checkInterval: TimeInterval = 24 * 3600
     static let pollInterval: TimeInterval = 3600
+    static let pageSize = 100
+    static let maxPages = 10
     static let workDirPrefix = "." + appName + "-update-"
 
     static var installedApp: URL {
@@ -1629,21 +1652,58 @@ enum Updater {
     }
     static func isNewer(_ a: [Int], than b: [Int]) -> Bool { b.lexicographicallyPrecedes(a) }
 
-    private struct GitHubRelease: Decodable {
-        let tagName: String
-        let draft: Bool
-        let prerelease: Bool
-        let assets: [GitHubAsset]
-    }
-    private struct GitHubAsset: Decodable {
-        let name: String
-        let browserDownloadUrl: URL
-        let size: Int
+    static func isTrustedDownloadURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        return host == "github.com" || host.hasSuffix(".githubusercontent.com")
     }
 
-    /// 仓库里四合一版版本号最大的正式发布（不看草稿和预发布）
-    static func latestRelease() async throws -> Release {
-        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=100")!)
+    /// GitHub 的 digest 是 "sha256:<64 位十六进制>"
+    static func sha256Hex(fromDigest digest: String?) -> String? {
+        guard let digest, digest.hasPrefix("sha256:") else { return nil }
+        let hex = digest.dropFirst("sha256:".count).lowercased()
+        guard hex.count == 64, hex.allSatisfy({ "0123456789abcdef".contains($0) }) else { return nil }
+        return hex
+    }
+
+    static func sha256Hex(of file: URL) throws -> String {
+        let h = try FileHandle(forReadingFrom: file)
+        defer { try? h.close() }
+        var hasher = SHA256()
+        while let chunk = try h.read(upToCount: 1 << 20), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 只在带本版 Mac 安装包的正式发布里挑版本号最大的：不看草稿、预发布、别的产品，也不看没带 Mac 包的发布
+    static func pickLatest(_ releases: [GitHubRelease]) throws -> Release {
+        let candidates = releases
+            .filter { !$0.draft && !$0.prerelease }
+            .compactMap { r -> (GitHubRelease, GitHubAsset, [Int])? in
+                guard let v = releaseVersion(tag: r.tagName), let a = r.assets.first(where: { $0.name == assetName }) else { return nil }
+                return (r, a, v)
+            }
+        guard let (r, asset, version) = candidates.max(by: { $0.2.lexicographicallyPrecedes($1.2) }) else { throw UpdateError.noRelease }
+        guard let sha = sha256Hex(fromDigest: asset.digest) else { throw UpdateError.noDigest(r.tagName) }
+        guard isTrustedDownloadURL(asset.browserDownloadUrl) else { throw UpdateError.untrustedURL(asset.browserDownloadUrl.absoluteString) }
+        return Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl, assetSize: asset.size, sha256: sha)
+    }
+
+    static func latestRelease(pageSize: Int = pageSize) async throws -> Release {
+        try pickLatest(try await allReleases(pageSize: pageSize, fetch: fetchReleasePage))
+    }
+
+    /// 一页一页拿，直到某页不满一页
+    static func allReleases(pageSize: Int, fetch: (_ page: Int, _ pageSize: Int) async throws -> [GitHubRelease]) async throws -> [GitHubRelease] {
+        var all: [GitHubRelease] = []
+        for page in 1...maxPages {
+            let batch = try await fetch(page, pageSize)
+            all += batch
+            if batch.count < pageSize { break }
+        }
+        return all
+    }
+
+    static func fetchReleasePage(_ page: Int, _ pageSize: Int) async throws -> [GitHubRelease] {
+        var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)/releases?per_page=\(pageSize)&page=\(page)")!)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue(appName, forHTTPHeaderField: "User-Agent")
         req.cachePolicy = .reloadIgnoringLocalCacheData   // GitHub 回应带 max-age=60，不跳过缓存的话刚发布的版本要等一分钟才看得到
@@ -1652,32 +1712,59 @@ enum Updater {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
         guard code == 200 else { throw UpdateError.http(code) }
         let dec = JSONDecoder(); dec.keyDecodingStrategy = .convertFromSnakeCase
-        let candidates = try dec.decode([GitHubRelease].self, from: data)
-            .filter { !$0.draft && !$0.prerelease }
-            .compactMap { r in releaseVersion(tag: r.tagName).map { (r, $0) } }
-        guard let (r, version) = candidates.max(by: { $0.1.lexicographicallyPrecedes($1.1) }) else { throw UpdateError.noRelease }
-        guard let asset = r.assets.first(where: { $0.name == assetName }) else { throw UpdateError.noAsset(r.tagName) }
-        return Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl, assetSize: asset.size)
+        return try dec.decode([GitHubRelease].self, from: data)
     }
 
-    /// 下载、解压、核对版本号，再整个换掉正在用的 .app。正在运行的这一份不受影响，重新启动后才是新版本
-    static func install(_ release: Release) async throws {
+    /// 解压前先看压缩包里的路径：不准有绝对路径或 ..
+    static func checkZipEntries(_ zip: URL) throws {
+        let names = try run("/usr/bin/zipinfo", ["-1", zip.path]).split(separator: "\n")
+        for n in names where n.hasPrefix("/") || n.split(separator: "/").contains("..") {
+            throw UpdateError.badPackage("压缩包里有越界路径 \(n)")
+        }
+    }
+
+    static func isInside(_ url: URL, _ root: URL) -> Bool {
+        url.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/")
+    }
+    static func isSymlink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+    }
+
+    /// 解压出来的 .app 本身不能是符号链接、要在解压目录里；里面的符号链接也不能指到 .app 外面
+    static func checkExtractedApp(_ app: URL, in work: URL) throws {
+        guard !isSymlink(app) else { throw UpdateError.badPackage("\(app.lastPathComponent) 是符号链接") }
+        guard isInside(app, work) else { throw UpdateError.badPackage("\(app.lastPathComponent) 不在解压目录里") }
+        guard let items = FileManager.default.enumerator(at: app, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
+            throw UpdateError.badPackage("读不了 \(app.lastPathComponent) 的内容")
+        }
+        for case let item as URL in items where isSymlink(item) && !isInside(item, app) {
+            throw UpdateError.badPackage("\(item.path.dropFirst(app.path.count)) 指到 .app 外面")
+        }
+    }
+    static func checkExecutable(_ exe: URL, in app: URL) throws {
+        guard !isSymlink(exe) else { throw UpdateError.badPackage("可执行文件是符号链接") }
+        guard isInside(exe, app) else { throw UpdateError.badPackage("可执行文件不在 .app 里") }
+        guard FileManager.default.isExecutableFile(atPath: exe.path) else { throw UpdateError.badPackage("缺少可执行文件") }
+    }
+
+    /// 下载、核对 sha256、解压、检查，再整个换掉正在用的 .app。正在运行的这一份不受影响，重新启动后才是新版本
+    static func install(_ release: Release, onProgress: @escaping (Double) -> Void) async throws {
         guard isInstalledCopy else { throw UpdateError.notInstalled }
+        guard isTrustedDownloadURL(release.assetURL) else { throw UpdateError.untrustedURL(release.assetURL.absoluteString) }
         let dest = installedApp
         let fm = FileManager.default
         // 解压到 .app 旁边：和目标在同一个磁盘上，最后一步才能原子替换
         let work = dest.deletingLastPathComponent().appendingPathComponent(workDirPrefix + UUID().uuidString)
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
-        var req = URLRequest(url: release.assetURL)
-        req.timeoutInterval = 120
-        let (tmp, resp) = try await URLSession.shared.download(for: req)
         let zip = work.appendingPathComponent(assetName)
-        try fm.moveItem(at: tmp, to: zip)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-        guard code == 200 else { throw UpdateError.http(code) }
+        try await AssetDownloader(destination: zip, onProgress: onProgress).download(release.assetURL)
+        let got = try sha256Hex(of: zip)
+        guard got == release.sha256 else { throw UpdateError.badPackage("sha256 是 \(got)，和发布里的 \(release.sha256) 对不上") }
+        try checkZipEntries(zip)
         try run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path])
         let newApp = work.appendingPathComponent("\(appName)/\(appName).app")
+        try checkExtractedApp(newApp, in: work)
         guard let bundle = Bundle(url: newApp), let info = bundle.infoDictionary,
               let v = info["CFBundleShortVersionString"] as? String else {
             throw UpdateError.badPackage("找不到 \(appName).app")
@@ -1686,7 +1773,8 @@ enum Updater {
         guard bundle.bundleIdentifier == Bundle.main.bundleIdentifier else {
             throw UpdateError.badPackage("bundle id 是 \(bundle.bundleIdentifier ?? "空的")，不是这个小程序")
         }
-        guard let exe = bundle.executableURL, fm.isExecutableFile(atPath: exe.path) else { throw UpdateError.badPackage("缺少可执行文件") }
+        guard let exe = bundle.executableURL else { throw UpdateError.badPackage("缺少可执行文件") }
+        try checkExecutable(exe, in: newApp)
         try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", newApp.path])
         _ = try fm.replaceItemAt(dest, withItemAt: newApp)
     }
@@ -1696,19 +1784,157 @@ enum Updater {
         try run("/bin/launchctl", ["kickstart", "-k", "gui/\(getuid())/\(launchLabel)"])
     }
 
-    private static func run(_ tool: String, _ args: [String]) throws {
+    /// 菜单栏图标右上角加一个点：有新版本可以更新
+    static func badged(_ base: NSImage) -> NSImage {
+        let img = NSImage(size: base.size, flipped: false) { r in
+            base.draw(in: r)
+            let d = r.width * 0.38
+            let dot = NSRect(x: r.maxX - d, y: r.maxY - d, width: d, height: d)
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: dot.insetBy(dx: -1.5, dy: -1.5)).fill()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+            NSColor.black.setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    @discardableResult
+    private static func run(_ tool: String, _ args: [String]) throws -> String {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: tool)
         p.arguments = args
-        let err = Pipe()
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
         p.standardError = err
         try p.run()
-        let errData = err.fileHandleForReading.readDataToEndOfFile()   // 先读完再等结束：输出塞满管道时对方会卡住
+        // 两个管道同时读完再等结束：任何一个塞满时对方都会卡住
+        var outData = Data()
+        let reading = DispatchGroup()
+        reading.enter()
+        DispatchQueue.global().async { outData = out.fileHandleForReading.readDataToEndOfFile(); reading.leave() }
+        let errData = err.fileHandleForReading.readDataToEndOfFile()
+        reading.wait()
         p.waitUntilExit()
         guard p.terminationStatus == 0 else {
             let msg = String(data: errData, encoding: .utf8) ?? ""
             throw UpdateError.tool(tool, p.terminationStatus, msg.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        return String(decoding: outData, as: UTF8.self)
+    }
+}
+
+/// 下载安装包：每次跳转都要还是 GitHub 的地址，边下载边回报进度
+final class AssetDownloader: NSObject, URLSessionDownloadDelegate {
+    private let destination: URL
+    private let onProgress: (Double) -> Void
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var failure: Error?
+    private var saved = false
+
+    init(destination: URL, onProgress: @escaping (Double) -> Void) {
+        self.destination = destination
+        self.onProgress = onProgress
+    }
+
+    func download(_ url: URL) async throws {
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 120
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            continuation = c
+            session.downloadTask(with: req).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let url = request.url, Updater.isTrustedDownloadURL(url) else {
+            failure = UpdateError.untrustedURL(request.url?.absoluteString ?? "空地址")
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        DispatchQueue.main.async { [onProgress] in onProgress(fraction) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard failure == nil else { return }
+        let code = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? -1
+        guard code == 200 else { failure = UpdateError.http(code); return }
+        guard let final = downloadTask.response?.url, Updater.isTrustedDownloadURL(final) else {
+            failure = UpdateError.untrustedURL(downloadTask.response?.url?.absoluteString ?? "空地址")
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: location, to: destination)
+            saved = true
+        } catch {
+            failure = error
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let e = failure ?? error {
+            continuation?.resume(throwing: e)
+        } else if !saved {
+            continuation?.resume(throwing: UpdateError.badPackage("下载没有完成"))
+        } else {
+            continuation?.resume()
+        }
+        continuation = nil
+    }
+}
+
+/// 系统通知：有新版本、更新完成。点「有新版本」那条会回到小程序弹出确认
+final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
+    static let availableID = "update-available"
+    static let updatedID = "update-finished"
+    var onOpenUpdate: (() -> Void)?
+
+    func start() { UNUserNotificationCenter.current().delegate = self }
+
+    /// 第一次会由系统问用户要不要允许通知；没被允许就只记日志
+    func post(id: String, title: String, body: String) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            if let error { log("通知权限出错：\(error.localizedDescription)"); return }
+            guard granted else { log("通知没被允许，没发出：\(title)"); return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
+                if let error { log("发通知失败：\(error.localizedDescription)") }
+            }
+        }
+    }
+    func requestPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, error in
+            if let error { log("通知权限出错：\(error.localizedDescription)") }
+        }
+    }
+    func remove(_ id: String) { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id]) }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.notification.request.identifier == Self.availableID {
+            DispatchQueue.main.async { [weak self] in self?.onOpenUpdate?() }
+        }
+        completionHandler()
     }
 }
 
@@ -1725,6 +1951,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var checkUpdateItem: NSMenuItem!
     var updateTimer: Timer?
     var updating = false   // 正在检查或下载更新，不重复开始
+    var availableRelease: Release?
+    var downloadProgress: Double?
+    var versionItem: NSMenuItem!
+    var statusIcon: NSImage?
+    let notifier = UpdateNotifier()
     /// 四个应用各有自己的设置文件，这个是整个小程序共用的，放在 UserDefaults
     var autoCheckUpdates: Bool {
         get { UserDefaults.standard.bool(forKey: Updater.autoCheckKey) }
@@ -1809,6 +2040,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         m.addItem(.separator())
         func add(_ t: String, _ s: Selector) { let i = NSMenuItem(title: t, action: s, keyEquivalent: ""); i.target = self; m.addItem(i) }
+        versionItem = NSMenuItem(title: "", action: nil, keyEquivalent: ""); versionItem.isEnabled = false
+        m.addItem(versionItem)
         autoCheckItem = NSMenuItem(title: "自动检查更新提示", action: #selector(toggleAutoCheck), keyEquivalent: "")
         autoCheckItem.target = self; m.addItem(autoCheckItem)
         checkUpdateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdateNow), keyEquivalent: "")
@@ -1830,11 +2063,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshUpdateItems()
     }
 
-    func refreshUpdateItems() {
-        autoCheckItem.state = autoCheckUpdates ? .on : .off
-        checkUpdateItem.title = updating ? "正在检查更新…" : "检查更新…"
-        checkUpdateItem.isEnabled = !updating
-    }
 
     @objc func openConfig() { NSWorkspace.shared.open(Config.dir) }
 
@@ -1842,15 +2070,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoCheckUpdates.toggle(); refreshUpdateItems(); log("自动检查更新提示 → \(autoCheckUpdates)")
         autoCheckForUpdate()
     }
-    @objc func checkForUpdateNow() { checkForUpdate(manual: true) }
+    @objc func checkForUpdateNow() {
+        if availableRelease != nil { openAvailableUpdate() } else { checkForUpdate(manual: true) }
+    }
+
+    func refreshUpdateItems() {
+        autoCheckItem.state = autoCheckUpdates ? .on : .off
+        checkUpdateItem.title = updateMenuTitle
+        checkUpdateItem.isEnabled = !updating
+        versionItem.title = "版本 \(Updater.installedVersionString ?? "未知")"
+        if statusIcon == nil { statusIcon = statusItem.button?.image }
+        if let base = statusIcon { statusItem.button?.image = availableRelease == nil ? base : Updater.badged(base) }
+    }
+    var updateMenuTitle: String {
+        if let p = downloadProgress { return p < 1 ? "正在下载更新… \(Int(p * 100))%" : "正在安装更新…" }
+        if updating { return "正在检查更新…" }
+        if let r = availableRelease { return "更新到 \(r.tag)…" }
+        return "检查更新…"
+    }
 
     /// 每小时看一次：开着自动检查、而且离上次检查满 24 小时才真的去查。启动 10 秒后先看一次
     func startUpdateTimer() {
+        notifier.onOpenUpdate = { [weak self] in self?.openAvailableUpdate() }
+        notifier.start()
+        announceUpdatedVersion()
         if Updater.isInstalledCopy { Updater.removeLeftoverWorkDirs() }
         let t = Timer(timeInterval: Updater.pollInterval, repeats: true) { [weak self] _ in self?.autoCheckForUpdate() }
         RunLoop.main.add(t, forMode: .common)
         updateTimer = t
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.autoCheckForUpdate() }
+    }
+
+    /// 更新后第一次启动：发通知说已经换成新版本
+    func announceUpdatedVersion() {
+        let d = UserDefaults.standard
+        guard let tag = d.string(forKey: Updater.updatedToKey) else { return }
+        d.removeObject(forKey: Updater.updatedToKey)
+        guard let v = Updater.installedVersionString, Updater.parseVersion(v) == Updater.releaseVersion(tag: tag) else {
+            log("更新标记是 \(tag)，但现在的版本是 \(Updater.installedVersionString ?? "未知")，不提示")
+            return
+        }
+        log("已更新到 \(v)")
+        notifier.post(id: UpdateNotifier.updatedID, title: "AI 开机动画已更新到 \(v)", body: "新版本已经在运行了。")
     }
 
     func autoCheckForUpdate() {
@@ -1860,7 +2121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkForUpdate(manual: false)
     }
 
-    /// 手动检查：结果（包括失败）都弹窗告诉用户。自动检查：失败只记日志、不算查过，下个小时再试
+    /// 手动检查：结果（包括失败）都弹窗告诉用户。自动检查：不弹窗，查到新版本只标记菜单栏图标、发通知；失败只记日志、不算查过，下个小时再试
     func checkForUpdate(manual: Bool) {
         guard !updating else { return }
         guard Updater.isInstalledCopy else {
@@ -1875,7 +2136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         updating = true; refreshUpdateItems()
         Task { @MainActor in
-            defer { self.updating = false; self.refreshUpdateItems() }
+            defer { self.updating = false; self.downloadProgress = nil; self.refreshUpdateItems() }
             let release: Release
             do {
                 release = try await Updater.latestRelease()
@@ -1886,34 +2147,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             UserDefaults.standard.set(Date(), forKey: Updater.lastCheckKey)
             guard Updater.isNewer(release.version, than: currentVersion) else {
+                self.availableRelease = nil
                 log("检查更新：已经是最新版本 \(current)（最新发布 \(release.tag)）")
                 if manual { self.showAlert("已经是最新版本", "现在的版本是 \(current)。") }
                 return
             }
             log("检查更新：有新版本 \(release.tag)，现在是 \(current)")
-            guard self.askToUpdate(release, current: current, manual: manual) else { return }
-            do {
-                try await Updater.install(release)
-            } catch {
-                log("更新失败：\(error.localizedDescription)")
-                self.showAlert("更新失败", "\(error.localizedDescription)\n\n现在的版本没有被改动。")
-                return
+            if manual {
+                await self.installIfConfirmed(release, current: current, offerNoMorePrompts: false)
+            } else {
+                self.availableRelease = release
+                self.notifier.post(id: UpdateNotifier.availableID, title: "AI 开机动画有新版本 \(release.tag)",
+                                   body: "点这里更新，或者在菜单栏图标的菜单里选「更新到 \(release.tag)…」。")
             }
-            self.restartAfterUpdate(release)
         }
     }
 
-    /// 「以后再说」不用另外记：上次检查时间已经是现在，24 小时后才会再提示
-    func askToUpdate(_ release: Release, current: String, manual: Bool) -> Bool {
+    /// 从通知或菜单点进来：用户这时正看着，才弹确认框
+    func openAvailableUpdate() {
+        guard !updating else { return }
+        guard let release = availableRelease else { checkForUpdate(manual: true); return }
+        guard let current = Updater.installedVersionString else {
+            log("检查更新：读不到自己的版本号")
+            showAlert("没法更新", "读不到这个小程序自己的版本号。")
+            return
+        }
+        updating = true; refreshUpdateItems()
+        Task { @MainActor in
+            defer { self.updating = false; self.downloadProgress = nil; self.refreshUpdateItems() }
+            await self.installIfConfirmed(release, current: current, offerNoMorePrompts: true)
+        }
+    }
+
+    @MainActor func installIfConfirmed(_ release: Release, current: String, offerNoMorePrompts: Bool) async {
+        notifier.remove(UpdateNotifier.availableID)
+        guard askToUpdate(release, current: current, offerNoMorePrompts: offerNoMorePrompts) else {
+            availableRelease = nil   // 以后再说：上次检查时间已经记下，24 小时后的检查会再标记
+            return
+        }
+        notifier.requestPermission()
+        downloadProgress = 0; refreshUpdateItems()
+        do {
+            try await Updater.install(release) { [weak self] p in
+                guard let self, Int(p * 100) != Int((self.downloadProgress ?? 0) * 100) else { return }
+                self.downloadProgress = p; self.refreshUpdateItems()
+            }
+        } catch {
+            log("更新失败：\(error.localizedDescription)")
+            showAlert("更新失败", "\(error.localizedDescription)\n\n现在的版本没有被改动。")
+            return
+        }
+        availableRelease = nil
+        restartAfterUpdate(release)
+    }
+
+    func askToUpdate(_ release: Release, current: String, offerNoMorePrompts: Bool) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
+        a.icon = alertIcon
         a.messageText = "AI 开机动画有新版本 \(release.tag)"
         a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 Claude、ChatGPT 这些应用，正在显示的背景会直接回来，不会再放开屏动画。"
         a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
-        if !manual {
-            // 自动弹出的提示会抢焦点：回车对应「以后再说」，免得正在别的 App 打字时误按回车就开始更新
-            a.buttons[0].keyEquivalent = ""
-            a.buttons[1].keyEquivalent = "\r"
+        if offerNoMorePrompts {
             a.showsSuppressionButton = true
             a.suppressionButton?.title = "不再提示"
         }
@@ -1937,6 +2232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             d.set(Date(), forKey: Updater.resumeLoopKey); d.set(showing, forKey: Updater.resumeProfilesKey)
         }
+        d.set(release.tag, forKey: Updater.updatedToKey)
         d.synchronize()   // 马上就会被 launchd 结束，先确保写进去
         log("已更新到 \(release.tag)，马上重新启动\(showing.isEmpty ? "" : "，重启后接回 \(showingControllers.map { $0.p.menuTitle }.joined(separator: "、")) 的循环背景")")
         do {
@@ -1948,9 +2244,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    var alertIcon: NSImage? {
+        (statusIcon ?? statusItem.button?.image)?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 48, weight: .regular))
+    }
+
     func showAlert(_ title: String, _ text: String) {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
+        a.icon = alertIcon
         a.messageText = title; a.informativeText = text
         a.addButton(withTitle: "好")
         a.runModal()
