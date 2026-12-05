@@ -1581,6 +1581,7 @@ struct Release {
 struct ReleaseNote {
     let version: [Int]
     let lines: [String]   // 每条一行，已经去掉 Markdown 记号
+    let macRelevant: Bool  // 这一版有没有 Mac 的改动：只写了 Windows / Linux 段的是 false
     var display: String { version.map(String.init).joined(separator: ".") }
 }
 
@@ -1700,15 +1701,17 @@ enum Updater {
         rel.notes = candidates
             .filter { !version.lexicographicallyPrecedes($0.2) }   // 不比要装的这一版新
             .sorted { $1.2.lexicographicallyPrecedes($0.2) }
-            .map { ReleaseNote(version: $0.2, lines: macNoteLines($0.0.body)) }
+            .map { r -> ReleaseNote in let m = macNotes(r.0.body); return ReleaseNote(version: r.2, lines: m.lines, macRelevant: m.relevant) }
         return rel
     }
 
     /// 从发布说明里取 Mac 相关的条目：有「**macOS**」段就只取那一段的条目；
     /// 有「**Windows**」「**Linux**」这类别的平台段、没有 macOS 段，就只取第一个平台段之前的条目；都没有就取全部条目。
     /// 只认「- 」开头的条目，代码块、安装命令、说明段落都不要；去掉 **、`、末尾的（PR #…，作者 @…）
-    static func macNoteLines(_ body: String?) -> [String] {
-        guard var body, !body.isEmpty else { return [] }
+    /// relevant：有 Mac 改动。有「**macOS**」段看那段有没有条目；没有任何平台段算有（老发布说明不分平台，宁可提示更新）；
+    /// 只有 Windows / Linux 段、前面也没有通用条目的，算只改了别的平台
+    static func macNotes(_ body: String?) -> (lines: [String], relevant: Bool) {
+        guard var body, !body.isEmpty else { return ([], true) }
         if body.count > 100_000 { body = String(body.prefix(100_000)) }   // 只防极端情况，正常发布说明远小于这个
         var lines: [String] = []
         var inCode = false
@@ -1735,7 +1738,7 @@ enum Updater {
         } else if let first = headers.first {
             range = 0..<first.0
         }
-        return lines[range].compactMap { t -> String? in
+        let items = lines[range].compactMap { t -> String? in
             guard t.hasPrefix("- ") || t.hasPrefix("* ") else { return nil }
             var x = String(t.dropFirst(2))
             x = x.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
@@ -1744,6 +1747,7 @@ enum Updater {
             if x.count > 300 { x = String(x.prefix(300)) + "…" }   // 网上来的内容，单条太长就截断
             return x.isEmpty ? nil : x
         }
+        return (items, !items.isEmpty || headers.isEmpty)
     }
 
     static func latestRelease(pageSize: Int = pageSize) async throws -> Release {
@@ -2236,6 +2240,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.availableRelease = nil
                 log("检查更新：已经是最新版本 \(current)（最新发布 \(release.tag)）")
                 if manual { self.showAlert("已经是最新版本", "当前版本 \(current)。") }
+                return
+            }
+            // 和 Windows 版共用发布：比当前新的这几版要是都只改了 Windows / Linux，Mac 就不用下载
+            guard release.notes.contains(where: { $0.macRelevant && Updater.isNewer($0.version, than: currentVersion) }) else {
+                self.availableRelease = nil
+                log("检查更新：最新发布 \(release.tag) 比 \(current) 新，但这期间只有别的平台的改动，Mac 不用更新")
+                if manual { self.showAlert("已经是最新版本", "当前版本 \(current)。新发布的 \(release.display) 只更新了 Windows 版，Mac 版不用更新。") }
                 return
             }
             log("检查更新：有新版本 \(release.tag)，现在是 \(current)")
