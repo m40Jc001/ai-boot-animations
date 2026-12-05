@@ -1320,7 +1320,15 @@ struct Release {
     let assetURL: URL
     let assetSize: Int
     let sha256: String
+    /// 从这个版本往前、同一产品各个正式发布的 Mac 更新说明（新的在前）；弹确认框时只列比现在版本新的
+    var notes: [ReleaseNote] = []
     /// 给用户看的版本号：只要数字（1.4.0），不带 gpt-v / gemini-v / aio-v 这类内部 tag 前缀
+    var display: String { version.map(String.init).joined(separator: ".") }
+}
+
+struct ReleaseNote {
+    let version: [Int]
+    let lines: [String]   // 每条一行，已经去掉 Markdown 记号
     var display: String { version.map(String.init).joined(separator: ".") }
 }
 
@@ -1328,6 +1336,7 @@ struct GitHubRelease: Decodable {
     let tagName: String
     let draft: Bool
     let prerelease: Bool
+    let body: String?
     let assets: [GitHubAsset]
 }
 struct GitHubAsset: Decodable {
@@ -1433,7 +1442,46 @@ enum Updater {
         guard let (r, asset, version) = candidates.max(by: { $0.2.lexicographicallyPrecedes($1.2) }) else { throw UpdateError.noRelease }
         guard let sha = sha256Hex(fromDigest: asset.digest) else { throw UpdateError.noDigest(r.tagName) }
         guard isTrustedDownloadURL(asset.browserDownloadUrl) else { throw UpdateError.untrustedURL(asset.browserDownloadUrl.absoluteString) }
-        return Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl, assetSize: asset.size, sha256: sha)
+        var rel = Release(tag: r.tagName, version: version, assetURL: asset.browserDownloadUrl, assetSize: asset.size, sha256: sha)
+        rel.notes = candidates
+            .filter { !version.lexicographicallyPrecedes($0.2) }   // 不比要装的这一版新
+            .sorted { $1.2.lexicographicallyPrecedes($0.2) }
+            .map { ReleaseNote(version: $0.2, lines: macNoteLines($0.0.body)) }
+        return rel
+    }
+
+    /// 从发布说明里取 Mac 相关的条目：有「**macOS**」段就只取那一段的条目；
+    /// 有「**Windows**」「**Linux**」这类别的平台段、没有 macOS 段，就只取第一个平台段之前的条目；都没有就取全部条目。
+    /// 只认「- 」开头的条目，代码块、安装命令、说明段落都不要；去掉 **、`、末尾的（PR #…，作者 @…）
+    static func macNoteLines(_ body: String?) -> [String] {
+        guard let body, !body.isEmpty else { return [] }
+        var lines: [String] = []
+        var inCode = false
+        for raw in body.components(separatedBy: .newlines) {
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("```") { inCode.toggle(); continue }
+            if !inCode { lines.append(t) }
+        }
+        func header(_ t: String) -> String? {
+            guard t.hasPrefix("**"), t.hasSuffix("**"), t.count > 4 else { return nil }
+            return String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces).lowercased()
+        }
+        let headers = lines.enumerated().compactMap { i, t in header(t).map { (i, $0) } }
+        var range = 0..<lines.count
+        if let mac = headers.firstIndex(where: { $0.1.hasPrefix("macos") }) {
+            let end = mac + 1 < headers.count ? headers[mac + 1].0 : lines.count
+            range = (headers[mac].0 + 1)..<end
+        } else if let first = headers.first {
+            range = 0..<first.0
+        }
+        return lines[range].compactMap { t -> String? in
+            guard t.hasPrefix("- ") || t.hasPrefix("* ") else { return nil }
+            var x = String(t.dropFirst(2))
+            x = x.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            x = x.replacingOccurrences(of: "[（(]PR #[0-9]+[，,][^）)]*[）)]\\s*$", with: "", options: .regularExpression)
+            x = x.trimmingCharacters(in: .whitespaces)
+            return x.isEmpty ? nil : x
+        }
     }
 
     static func latestRelease(pageSize: Int = pageSize) async throws -> Release {
@@ -2056,6 +2104,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restartAfterUpdate(release)
     }
 
+    /// 确认框里列「这次更新包括」：比现在版本新、不比要装的版本新的各个发布，新的在前；太长时可以滚动
+    static func notesView(_ release: Release, after current: [Int]?) -> NSView? {
+        let notes = release.notes.filter { n in current.map { $0.lexicographicallyPrecedes(n.version) } ?? (n.version == release.version) }
+        guard !notes.isEmpty else { return nil }
+        let text = NSMutableAttributedString()
+        let body = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        let bold = NSFont.boldSystemFont(ofSize: NSFont.smallSystemFontSize)
+        let para = NSMutableParagraphStyle(); para.headIndent = 12; para.paragraphSpacing = 2
+        func add(_ s: String, _ f: NSFont, _ p: NSParagraphStyle? = nil) {
+            var attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: NSColor.labelColor]
+            if let p { attrs[.paragraphStyle] = p }
+            text.append(NSAttributedString(string: s, attributes: attrs))
+        }
+        add("这次更新包括：\n", bold)
+        for (i, n) in notes.prefix(10).enumerated() {
+            add((i == 0 ? "" : "\n") + n.display + "\n", bold)
+            if n.lines.isEmpty { add("· 这一版没有写 Mac 版的更新说明\n", body, para) }
+            for l in n.lines.prefix(20) { add("· " + l + "\n", body, para) }
+        }
+        if notes.count > 10 { add("\n……还有 \(notes.count - 10) 个更早的版本\n", body) }
+        let width: CGFloat = 380
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
+        tv.isEditable = false; tv.isSelectable = true; tv.drawsBackground = false
+        tv.textContainerInset = NSSize(width: 0, height: 4)
+        tv.textContainer?.widthTracksTextView = true
+        tv.textStorage?.setAttributedString(text)
+        tv.layoutManager?.ensureLayout(for: tv.textContainer!)
+        let h = (tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 100) + 8
+        tv.frame.size.height = h
+        let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(h, 220)))
+        sv.hasVerticalScroller = h > 220; sv.drawsBackground = false; sv.borderType = .noBorder
+        sv.documentView = tv
+        return sv
+    }
+
     func askToUpdate(_ release: Release, current: String, offerNoMorePrompts: Bool) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
@@ -2063,6 +2146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.messageText = "Antigravity 开机动画有新版本 \(release.display)"
         a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 Antigravity，正在显示的背景会直接回来，不会再放开屏动画。"
         a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
+        if let view = Self.notesView(release, after: Updater.parseVersion(current)) { a.accessoryView = view }
         if offerNoMorePrompts {
             a.showsSuppressionButton = true
             a.suppressionButton?.title = "不再自动检查更新"
