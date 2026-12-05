@@ -1708,7 +1708,8 @@ enum Updater {
     /// 有「**Windows**」「**Linux**」这类别的平台段、没有 macOS 段，就只取第一个平台段之前的条目；都没有就取全部条目。
     /// 只认「- 」开头的条目，代码块、安装命令、说明段落都不要；去掉 **、`、末尾的（PR #…，作者 @…）
     static func macNoteLines(_ body: String?) -> [String] {
-        guard let body, !body.isEmpty else { return [] }
+        guard var body, !body.isEmpty else { return [] }
+        if body.count > 20000 { body = String(body.prefix(20000)) }
         var lines: [String] = []
         var inCode = false
         for raw in body.components(separatedBy: .newlines) {
@@ -1716,13 +1717,19 @@ enum Updater {
             if t.hasPrefix("```") { inCode.toggle(); continue }
             if !inCode { lines.append(t) }
         }
+        // 平台标题：整行是「**macOS**」「**Windows：**」这类粗体，去掉空格和中英文冒号后是平台名才算；别的粗体行（如「**修复**」）不算分段
+        let platforms = ["macos", "mac", "windows", "linux"]
         func header(_ t: String) -> String? {
-            guard t.hasPrefix("**"), t.hasSuffix("**"), t.count > 4 else { return nil }
-            return String(t.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespaces).lowercased()
+            guard t.hasPrefix("**"), t.count > 4 else { return nil }
+            var x = t.trimmingCharacters(in: CharacterSet(charactersIn: " :：*"))
+            x = x.replacingOccurrences(of: " ", with: "").lowercased()
+            let tail = t.replacingOccurrences(of: " ", with: "")
+            guard tail.hasSuffix("**") || tail.hasSuffix("**:") || tail.hasSuffix("**：") else { return nil }
+            return platforms.contains(x) ? x : nil
         }
         let headers = lines.enumerated().compactMap { i, t in header(t).map { (i, $0) } }
         var range = 0..<lines.count
-        if let mac = headers.firstIndex(where: { $0.1.hasPrefix("macos") }) {
+        if let mac = headers.firstIndex(where: { $0.1 == "macos" || $0.1 == "mac" }) {
             let end = mac + 1 < headers.count ? headers[mac + 1].0 : lines.count
             range = (headers[mac].0 + 1)..<end
         } else if let first = headers.first {
@@ -1732,8 +1739,9 @@ enum Updater {
             guard t.hasPrefix("- ") || t.hasPrefix("* ") else { return nil }
             var x = String(t.dropFirst(2))
             x = x.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
-            x = x.replacingOccurrences(of: "[（(]PR #[0-9]+[，,][^）)]*[）)]\\s*$", with: "", options: .regularExpression)
+            x = x.replacingOccurrences(of: "[（(]PR #[0-9]+[，,] *作者 *@[^）)]+[）)]\\s*$", with: "", options: .regularExpression)
             x = x.trimmingCharacters(in: .whitespaces)
+            if x.count > 300 { x = String(x.prefix(300)) + "…" }   // 网上来的内容，单条太长就截断
             return x.isEmpty ? nil : x
         }
     }
@@ -2284,37 +2292,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         restartAfterUpdate(release)
     }
 
-    /// 确认框里列「这次更新包括」：比现在版本新、不比要装的版本新的各个发布，新的在前；太长时可以滚动
+    /// 确认框里的更新说明：比现在版本新、不比要装的版本新的各个发布，新的在前；没写 Mac 说明的版本跳过，全都没写就不显示。
+    /// 只跨一个版本时不再重复写版本号（标题里已经有了）。说明区有底色和边框，太长时在框里滚动
     static func notesView(_ release: Release, after current: [Int]?) -> NSView? {
-        let notes = release.notes.filter { n in current.map { $0.lexicographicallyPrecedes(n.version) } ?? (n.version == release.version) }
+        let notes = release.notes
+            .filter { n in current.map { $0.lexicographicallyPrecedes(n.version) } ?? (n.version == release.version) }
+            .filter { !$0.lines.isEmpty }
         guard !notes.isEmpty else { return nil }
         let text = NSMutableAttributedString()
         let body = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         let bold = NSFont.boldSystemFont(ofSize: NSFont.smallSystemFontSize)
-        let para = NSMutableParagraphStyle(); para.headIndent = 12; para.paragraphSpacing = 2
-        func add(_ s: String, _ f: NSFont, _ p: NSParagraphStyle? = nil) {
-            var attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: NSColor.labelColor]
+        let para = NSMutableParagraphStyle(); para.headIndent = 10; para.paragraphSpacing = 3
+        func add(_ s: String, _ f: NSFont, _ c: NSColor = .labelColor, _ p: NSParagraphStyle? = nil) {
+            var attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: c]
             if let p { attrs[.paragraphStyle] = p }
             text.append(NSAttributedString(string: s, attributes: attrs))
         }
-        add("这次更新包括：\n", bold)
-        for (i, n) in notes.prefix(10).enumerated() {
-            add((i == 0 ? "" : "\n") + n.display + "\n", bold)
-            if n.lines.isEmpty { add("· 这一版没有写 Mac 版的更新说明\n", body, para) }
-            for l in n.lines.prefix(20) { add("· " + l + "\n", body, para) }
+        let shown = notes.prefix(20)
+        for (i, n) in shown.enumerated() {
+            if notes.count > 1 { add((i == 0 ? "" : "\n") + n.display + "\n", bold) }
+            for l in n.lines { add("· " + l + "\n", body, .labelColor, para) }
         }
-        if notes.count > 10 { add("\n……还有 \(notes.count - 10) 个更早的版本\n", body) }
-        let width: CGFloat = 380
+        if notes.count > shown.count { add("\n另有 \(notes.count - shown.count) 个更早的版本没有列出\n", body, .secondaryLabelColor) }
+        let width: CGFloat = 380, inset: CGFloat = 8
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
         tv.isEditable = false; tv.isSelectable = true; tv.drawsBackground = false
-        tv.textContainerInset = NSSize(width: 0, height: 4)
+        tv.textContainerInset = NSSize(width: inset, height: inset)
         tv.textContainer?.widthTracksTextView = true
         tv.textStorage?.setAttributedString(text)
         tv.layoutManager?.ensureLayout(for: tv.textContainer!)
-        let h = (tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 100) + 8
+        let h = (tv.layoutManager?.usedRect(for: tv.textContainer!).height ?? 100) + inset * 2
         tv.frame.size.height = h
         let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(h, 220)))
-        sv.hasVerticalScroller = h > 220; sv.drawsBackground = false; sv.borderType = .noBorder
+        sv.hasVerticalScroller = h > 220; sv.autohidesScrollers = false
+        sv.drawsBackground = true; sv.backgroundColor = .controlBackgroundColor; sv.borderType = .bezelBorder
         sv.documentView = tv
         return sv
     }
@@ -2326,7 +2337,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.messageText = "AI 开机动画有新版本 \(release.display)"
         a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 Claude、ChatGPT 这些应用，正在显示的背景会直接回来，不会再放开屏动画。"
         a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
-        if let view = Self.notesView(release, after: Updater.parseVersion(current)) { a.accessoryView = view }
+        if let view = Self.notesView(release, after: Updater.parseVersion(current)) {
+            a.accessoryView = view
+            a.informativeText += "\n\n这次更新包括："
+        }
         if offerNoMorePrompts {
             a.showsSuppressionButton = true
             a.suppressionButton?.title = "不再自动检查更新"
