@@ -1920,29 +1920,30 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// 第一次会由系统问用户要不要允许通知；没被允许就只记日志
     /// ask = false：后台发的，只在已经有通知权限时发，不弹系统授权框（用户手动检查或确认更新时才申请权限）
-    func post(id: String, ask: Bool = true, title: String, body: String) {
+    func post(id: String, ask: Bool = true, title: String, body: String, onSent: (() -> Void)? = nil) {
         let center = UNUserNotificationCenter.current()
         guard ask else {
             center.getNotificationSettings { st in
                 guard st.authorizationStatus == .authorized || st.authorizationStatus == .provisional else {
                     log("还没有通知权限，后台不申请，只在菜单里标记：\(title)"); return
                 }
-                self.deliver(center, id: id, title: title, body: body)
+                self.deliver(center, id: id, title: title, body: body, onSent: onSent)
             }
             return
         }
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error { log("通知权限出错：\(error.localizedDescription)"); return }
             guard granted else { log("通知没被允许，没发出：\(title)"); return }
-            self.deliver(center, id: id, title: title, body: body)
+            self.deliver(center, id: id, title: title, body: body, onSent: onSent)
         }
     }
-    private func deliver(_ center: UNUserNotificationCenter, id: String, title: String, body: String) {
+    private func deliver(_ center: UNUserNotificationCenter, id: String, title: String, body: String, onSent: (() -> Void)?) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
-            if let error { log("发通知失败：\(error.localizedDescription)") }
+            if let error { log("发通知失败：\(error.localizedDescription)"); return }
+            onSent?()
         }
     }
     func requestPermission() {
@@ -2140,7 +2141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         log("已更新到 \(v)")
-        notifier.post(id: UpdateNotifier.updatedID, title: "AI 开机动画已更新到 \(v)", body: "新版本已经在运行了。")
+        notifier.post(id: UpdateNotifier.updatedID, ask: false, title: "AI 开机动画已更新到 \(v)", body: "新版本已经在运行了。")
     }
 
     func autoCheckForUpdate() {
@@ -2187,9 +2188,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 self.availableRelease = release
                 guard UserDefaults.standard.string(forKey: Updater.notifiedKey) != release.display else { return }
-                UserDefaults.standard.set(release.display, forKey: Updater.notifiedKey)
                 self.notifier.post(id: UpdateNotifier.availableID, ask: false, title: "AI 开机动画有新版本 \(release.display)",
-                                   body: "点这里更新。")
+                                   body: "点这里更新。") {
+                                       // 系统真的收下这条通知才记账：没权限、发送失败的，下次还会再提醒
+                                       UserDefaults.standard.set(release.display, forKey: Updater.notifiedKey)
+                                   }
             }
         }
     }
