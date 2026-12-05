@@ -1477,14 +1477,14 @@ enum Updater {
             return platforms.contains(x) ? x : nil
         }
         let headers = lines.enumerated().compactMap { i, t in header(t).map { (i, $0) } }
-        var range = 0..<lines.count
-        if let mac = headers.firstIndex(where: { $0.1 == "macos" || $0.1 == "mac" }) {
+        // 取哪些行：第一个平台段之前的通用部分，加上 macOS 段（有的话）
+        var picked = Array(lines[0..<(headers.first?.0 ?? lines.count)])
+        let mac = headers.firstIndex(where: { $0.1 == "macos" || $0.1 == "mac" })
+        if let mac {
             let end = mac + 1 < headers.count ? headers[mac + 1].0 : lines.count
-            range = (headers[mac].0 + 1)..<end
-        } else if let first = headers.first {
-            range = 0..<first.0
+            picked += lines[(headers[mac].0 + 1)..<end]
         }
-        let items = lines[range].compactMap { t -> String? in
+        let items = picked.compactMap { t -> String? in
             guard t.hasPrefix("- ") || t.hasPrefix("* ") else { return nil }
             var x = String(t.dropFirst(2))
             x = x.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
@@ -1493,7 +1493,8 @@ enum Updater {
             if x.count > 300 { x = String(x.prefix(300)) + "…" }   // 网上来的内容，单条太长就截断
             return x.isEmpty ? nil : x
         }
-        return (items, !items.isEmpty || headers.isEmpty)
+        // 有 macOS 段（哪怕写的是一段话、不是条目）、或者根本不分平台、或者开头有通用条目，都算有 Mac 改动
+        return (items, mac != nil || headers.isEmpty || !items.isEmpty)
     }
 
     static func latestRelease(pageSize: Int = pageSize) async throws -> Release {
@@ -2065,8 +2066,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 和 Windows 版共用发布：比当前新的这几版要是都只改了 Windows / Linux，Mac 就不用下载
             guard release.notes.contains(where: { $0.macRelevant && Updater.isNewer($0.version, than: currentVersion) }) else {
                 self.availableRelease = nil
+                self.notifier.remove(UpdateNotifier.availableID)
                 log("检查更新：最新发布 \(release.tag) 比 \(current) 新，但这期间只有别的平台的改动，Mac 不用更新")
-                if manual { self.showAlert("已经是最新版本", "当前版本 \(current)。新发布的 \(release.display) 只更新了 Windows 版，Mac 版不用更新。") }
+                if manual { self.showAlert("已经是最新版本", "当前版本 \(current)。新发布的 \(release.display) 只更新了 Windows / Linux 版，Mac 版不用更新。") }
                 return
             }
             log("检查更新：有新版本 \(release.tag)，现在是 \(current)")
