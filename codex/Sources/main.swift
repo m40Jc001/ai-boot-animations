@@ -2058,7 +2058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard Updater.isNewer(release.version, than: currentVersion) else {
                 self.availableRelease = nil
                 log("检查更新：已经是最新版本 \(current)（最新发布 \(release.tag)）")
-                if manual { self.showAlert("已经是最新版本", "现在的版本是 \(current)。") }
+                if manual { self.showAlert("已经是最新版本", "当前版本 \(current)。") }
                 return
             }
             log("检查更新：有新版本 \(release.tag)，现在是 \(current)")
@@ -2108,7 +2108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         } catch {
             log("更新失败：\(error.localizedDescription)")
-            showAlert("更新失败", "没能下载或装好新版本，现在的版本没有被改动，过一会儿再试试。")
+            showAlert("更新失败", "没能下载或装好新版本，当前版本没有被改动，过一会儿再试试。")
             return
         }
         availableRelease = nil
@@ -2123,8 +2123,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .filter { !$0.lines.isEmpty }
         guard !notes.isEmpty else { return nil }
         let text = NSMutableAttributedString()
-        let body = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        let bold = NSFont.boldSystemFont(ofSize: NSFont.smallSystemFontSize)
+        let body = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let bold = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
         let para = NSMutableParagraphStyle(); para.headIndent = 10; para.paragraphSpacing = 3
         func add(_ s: String, _ f: NSFont, _ c: NSColor = .labelColor, _ p: NSParagraphStyle? = nil) {
             var attrs: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: c]
@@ -2138,7 +2138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             for l in n.lines { add("· " + l + "\n", body, .labelColor, para) }
         }
         if notes.count > shown.count { add("\n另有 \(notes.count - shown.count) 个更早的版本没有列出\n", body, .secondaryLabelColor) }
-        let width: CGFloat = 380, inset: CGFloat = 8
+        let width: CGFloat = 380, inset: CGFloat = 0
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
         tv.isEditable = false; tv.isSelectable = true; tv.drawsBackground = false
         tv.textContainerInset = NSSize(width: inset, height: inset)
@@ -2149,7 +2149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tv.frame.size.height = h
         let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: min(h, 220)))
         sv.hasVerticalScroller = h > 220; sv.autohidesScrollers = false
-        sv.drawsBackground = true; sv.backgroundColor = .controlBackgroundColor; sv.borderType = .bezelBorder
+        sv.drawsBackground = false; sv.borderType = .noBorder   // 纤云不要白底和边框；内容超高时滚动条常显
         sv.documentView = tv
         return sv
     }
@@ -2159,11 +2159,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = NSAlert()
         a.icon = alertIcon
         a.messageText = "GPT 开机动画有新版本 \(release.display)"
-        a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 ChatGPT，正在显示的背景会直接回来，不会再放开屏动画。"
+        a.informativeText = "当前版本 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 ChatGPT，正在显示的背景会直接回来，不会再放开屏动画。"
         a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
         if let view = Self.notesView(release, after: Updater.parseVersion(current)) {
             a.accessoryView = view
-            a.informativeText += "\n\n这次更新包括："
+            a.informativeText += "\n\n本次更新包括："
         }
         if offerNoMorePrompts {
             a.showsSuppressionButton = true
