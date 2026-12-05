@@ -1454,7 +1454,7 @@ enum Updater {
     /// 只认「- 」开头的条目，代码块、安装命令、说明段落都不要；去掉 **、`、末尾的（PR #…，作者 @…）
     static func macNoteLines(_ body: String?) -> [String] {
         guard var body, !body.isEmpty else { return [] }
-        if body.count > 20000 { body = String(body.prefix(20000)) }
+        if body.count > 100_000 { body = String(body.prefix(100_000)) }   // 只防极端情况，正常发布说明远小于这个
         var lines: [String] = []
         var inCode = false
         for raw in body.components(separatedBy: .newlines) {
@@ -2129,7 +2129,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let shown = notes.prefix(20)
         for (i, n) in shown.enumerated() {
-            if notes.count > 1 { add((i == 0 ? "" : "\n") + n.display + "\n", bold) }
+            // 只有一份、而且就是要装的这一版时才省掉版本号；只剩更早某一版的说明时照样标出是哪一版
+            if !(notes.count == 1 && n.version == release.version) { add((i == 0 ? "" : "\n") + n.display + "\n", bold) }
             for l in n.lines { add("· " + l + "\n", body, .labelColor, para) }
         }
         if notes.count > shown.count { add("\n另有 \(notes.count - shown.count) 个更早的版本没有列出\n", body, .secondaryLabelColor) }
