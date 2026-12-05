@@ -1450,11 +1450,9 @@ enum Updater {
         return rel
     }
 
-    /// 从发布说明里取 Mac 相关的条目：有「**macOS**」段就只取那一段的条目；
-    /// 有「**Windows**」「**Linux**」这类别的平台段、没有 macOS 段，就只取第一个平台段之前的条目；都没有就取全部条目。
-    /// 只认「- 」开头的条目，代码块、安装命令、说明段落都不要；去掉 **、`、末尾的（PR #…，作者 @…）
-    /// relevant：有 Mac 改动。有「**macOS**」段看那段有没有条目；没有任何平台段算有（老发布说明不分平台，宁可提示更新）；
-    /// 只有 Windows / Linux 段、前面也没有通用条目的，算只改了别的平台
+    /// 从发布说明里取 Mac 相关的条目：第一个平台段（「**macOS**」「**Windows**」「**Linux**」这类粗体标题行）之前的通用条目，加上 macOS 段的条目；
+    /// 只认「- 」「* 」开头的条目，代码块、安装命令、说明段落都不要；去掉 **、`、末尾的（PR #…，作者 @…）。
+    /// relevant：有 Mac 改动。有 macOS 段（写成段落也算）、不分平台段、或开头有通用条目都算；只有 Windows / Linux 段的不算
     static func macNotes(_ body: String?) -> (lines: [String], relevant: Bool) {
         guard var body, !body.isEmpty else { return ([], true) }
         if body.count > 100_000 { body = String(body.prefix(100_000)) }   // 只防极端情况，正常发布说明远小于这个
