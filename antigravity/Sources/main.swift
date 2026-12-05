@@ -1320,6 +1320,8 @@ struct Release {
     let assetURL: URL
     let assetSize: Int
     let sha256: String
+    /// 给用户看的版本号：只要数字（1.4.0），不带 gpt-v / gemini-v / aio-v 这类内部 tag 前缀
+    var display: String { version.map(String.init).joined(separator: ".") }
 }
 
 struct GitHubRelease: Decodable {
@@ -1345,6 +1347,7 @@ enum Updater {
     static let resumeLoopKey = "resumeLoopAfterUpdate"   // 更新重启前背景正在显示的时间，重启后直接接回循环背景
     static let resumeLoopValidFor: TimeInterval = 60   // 只认这么久以内的标记，免得残留的标记在下次登录时冒出背景
     static let updatedToKey = "updatedToRelease"
+    static let notifiedKey = "notifiedUpdateVersion"   // 已经发过通知的新版本，同一个版本只主动提醒一次
     static let checkInterval: TimeInterval = 24 * 3600
     static let pollInterval: TimeInterval = 3600
     static let pageSize = 100
@@ -1472,23 +1475,33 @@ enum Updater {
     static func isInside(_ url: URL, _ root: URL) -> Bool {
         url.resolvingSymlinksInPath().path.hasPrefix(root.resolvingSymlinksInPath().path + "/")
     }
-    static func isSymlink(_ url: URL) -> Bool {
-        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true
+    /// 读不到属性就报错（当成检查失败、不安装），不能当成「不是符号链接」放行
+    static func isSymlink(_ url: URL) throws -> Bool {
+        guard let v = try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink else {
+            throw UpdateError.badPackage("读不了 \(url.lastPathComponent) 的属性")
+        }
+        return v
     }
 
     /// 解压出来的 .app 本身不能是符号链接、要在解压目录里；里面的符号链接也不能指到 .app 外面
     static func checkExtractedApp(_ app: URL, in work: URL) throws {
-        guard !isSymlink(app) else { throw UpdateError.badPackage("\(app.lastPathComponent) 是符号链接") }
+        guard try !isSymlink(app) else { throw UpdateError.badPackage("\(app.lastPathComponent) 是符号链接") }
         guard isInside(app, work) else { throw UpdateError.badPackage("\(app.lastPathComponent) 不在解压目录里") }
-        guard let items = FileManager.default.enumerator(at: app, includingPropertiesForKeys: [.isSymbolicLinkKey]) else {
+        var walkError: Error?
+        guard let items = FileManager.default.enumerator(at: app, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [],
+                                                         errorHandler: { _, e in walkError = e; return false }) else {
             throw UpdateError.badPackage("读不了 \(app.lastPathComponent) 的内容")
         }
-        for case let item as URL in items where isSymlink(item) && !isInside(item, app) {
-            throw UpdateError.badPackage("\(item.path.dropFirst(app.path.count)) 指到 .app 外面")
+        for case let item as URL in items {
+            if try isSymlink(item), !isInside(item, app) {
+                throw UpdateError.badPackage("\(item.path.dropFirst(app.path.count)) 指到 .app 外面")
+            }
         }
+        // 中途有子目录读不了，枚举会提前停：没检查完就不装
+        if let walkError { throw UpdateError.badPackage("读不了 \(app.lastPathComponent) 的内容：\(walkError.localizedDescription)") }
     }
     static func checkExecutable(_ exe: URL, in app: URL) throws {
-        guard !isSymlink(exe) else { throw UpdateError.badPackage("可执行文件是符号链接") }
+        guard try !isSymlink(exe) else { throw UpdateError.badPackage("可执行文件是符号链接") }
         guard isInside(exe, app) else { throw UpdateError.badPackage("可执行文件不在 .app 里") }
         guard FileManager.default.isExecutableFile(atPath: exe.path) else { throw UpdateError.badPackage("缺少可执行文件") }
     }
@@ -1505,6 +1518,7 @@ enum Updater {
         defer { try? fm.removeItem(at: work) }
         let zip = work.appendingPathComponent(assetName)
         try await AssetDownloader(destination: zip, onProgress: onProgress).download(release.assetURL)
+        await MainActor.run { onProgress(1) }
         let got = try sha256Hex(of: zip)
         guard got == release.sha256 else { throw UpdateError.badPackage("sha256 是 \(got)，和发布里的 \(release.sha256) 对不上") }
         try checkZipEntries(zip)
@@ -1651,17 +1665,30 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate {
     func start() { UNUserNotificationCenter.current().delegate = self }
 
     /// 第一次会由系统问用户要不要允许通知；没被允许就只记日志
-    func post(id: String, title: String, body: String) {
+    /// ask = false：后台发的，只在已经有通知权限时发，不弹系统授权框（用户手动检查或确认更新时才申请权限）
+    func post(id: String, ask: Bool = true, title: String, body: String) {
         let center = UNUserNotificationCenter.current()
+        guard ask else {
+            center.getNotificationSettings { st in
+                guard st.authorizationStatus == .authorized || st.authorizationStatus == .provisional else {
+                    log("还没有通知权限，后台不申请，只在菜单里标记：\(title)"); return
+                }
+                self.deliver(center, id: id, title: title, body: body)
+            }
+            return
+        }
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             if let error { log("通知权限出错：\(error.localizedDescription)"); return }
             guard granted else { log("通知没被允许，没发出：\(title)"); return }
-            let content = UNMutableNotificationContent()
-            content.title = title
-            content.body = body
-            center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
-                if let error { log("发通知失败：\(error.localizedDescription)") }
-            }
+            self.deliver(center, id: id, title: title, body: body)
+        }
+    }
+    private func deliver(_ center: UNUserNotificationCenter, id: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
+            if let error { log("发通知失败：\(error.localizedDescription)") }
         }
     }
     func requestPermission() {
@@ -1829,7 +1856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(.separator())
         versionItem = NSMenuItem(title: "", action: nil, keyEquivalent: ""); versionItem.isEnabled = false
         m.addItem(versionItem)
-        autoCheckItem = item("自动检查更新提示", #selector(toggleAutoCheck), m)
+        autoCheckItem = item("自动检查更新", #selector(toggleAutoCheck), m)
         checkUpdateItem = item("检查更新…", #selector(checkForUpdateNow), m)
         m.addItem(.separator())
         item("设置窗口…", #selector(openSettings), m)
@@ -1891,6 +1918,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoCheckForUpdate()
     }
     @objc func checkForUpdateNow() {
+        notifier.requestPermission()   // 用户自己点的，这时才问通知权限
         if availableRelease != nil { openAvailableUpdate() } else { checkForUpdate(manual: true) }
     }
 
@@ -1905,7 +1933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var updateMenuTitle: String {
         if let p = downloadProgress { return p < 1 ? "正在下载更新… \(Int(p * 100))%" : "正在安装更新…" }
         if updating { return "正在检查更新…" }
-        if let r = availableRelease { return "更新到 \(r.tag)…" }
+        if let r = availableRelease { return "更新到 \(r.display)…" }
         return "检查更新…"
     }
 
@@ -1918,7 +1946,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let t = Timer(timeInterval: Updater.pollInterval, repeats: true) { [weak self] _ in self?.autoCheckForUpdate() }
         RunLoop.main.add(t, forMode: .common)
         updateTimer = t
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in self?.autoCheckForUpdate() }
+        // 开机后第一次检查错开 10–60 秒：同时装了几个版本时别一起去查、一起发通知
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10 + Double.random(in: 0...50)) { [weak self] in self?.autoCheckForUpdate() }
     }
 
     /// 更新后第一次启动：发通知说已经换成新版本
@@ -1962,7 +1991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 release = try await Updater.latestRelease()
             } catch {
                 log("检查更新失败：\(error.localizedDescription)")
-                if manual { self.showAlert("检查更新失败", error.localizedDescription) }
+                if manual { self.showAlert("检查更新失败", "这次没能查到新版本的信息，可能是网络不好或 GitHub 暂时访问不了，过一会儿再试试。") }
                 return
             }
             UserDefaults.standard.set(Date(), forKey: Updater.lastCheckKey)
@@ -1977,8 +2006,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 await self.installIfConfirmed(release, current: current, offerNoMorePrompts: false)
             } else {
                 self.availableRelease = release
-                self.notifier.post(id: UpdateNotifier.availableID, title: "Antigravity 开机动画有新版本 \(release.tag)",
-                                   body: "点这里更新，或者在菜单栏图标的菜单里选「更新到 \(release.tag)…」。")
+                guard UserDefaults.standard.string(forKey: Updater.notifiedKey) != release.display else { return }
+                UserDefaults.standard.set(release.display, forKey: Updater.notifiedKey)
+                self.notifier.post(id: UpdateNotifier.availableID, ask: false, title: "Antigravity 开机动画有新版本 \(release.display)",
+                                   body: "点这里更新。")
             }
         }
     }
@@ -2002,19 +2033,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @MainActor func installIfConfirmed(_ release: Release, current: String, offerNoMorePrompts: Bool) async {
         notifier.remove(UpdateNotifier.availableID)
         guard askToUpdate(release, current: current, offerNoMorePrompts: offerNoMorePrompts) else {
-            availableRelease = nil   // 以后再说：上次检查时间已经记下，24 小时后的检查会再标记
+            availableRelease = release   // 以后再说：菜单里的「更新到 …」和图标标记留着，想更新时直接点
             return
         }
         notifier.requestPermission()
         downloadProgress = 0; refreshUpdateItems()
         do {
             try await Updater.install(release) { [weak self] p in
-                guard let self, Int(p * 100) != Int((self.downloadProgress ?? 0) * 100) else { return }
+                // 下载完已经切到「正在安装更新…」后，晚到的进度回调不再改回百分比
+                guard let self, self.downloadProgress != 1, Int(p * 100) != Int((self.downloadProgress ?? 0) * 100) else { return }
                 self.downloadProgress = p; self.refreshUpdateItems()
             }
         } catch {
             log("更新失败：\(error.localizedDescription)")
-            showAlert("更新失败", "\(error.localizedDescription)\n\n现在的版本没有被改动。")
+            showAlert("更新失败", "没能下载或装好新版本，现在的版本没有被改动，过一会儿再试试。")
             return
         }
         availableRelease = nil
@@ -2025,17 +2057,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.icon = alertIcon
-        a.messageText = "Antigravity 开机动画有新版本 \(release.tag)"
+        a.messageText = "Antigravity 开机动画有新版本 \(release.display)"
         a.informativeText = "现在的版本是 \(current)。更新会下载约 \(ByteCountFormatter.string(fromByteCount: Int64(release.assetSize), countStyle: .file))，装好后马上重新启动这个小程序：不影响 Antigravity，正在显示的背景会直接回来，不会再放开屏动画。"
         a.addButton(withTitle: "更新"); a.addButton(withTitle: "以后再说")
         if offerNoMorePrompts {
             a.showsSuppressionButton = true
-            a.suppressionButton?.title = "不再提示"
+            a.suppressionButton?.title = "不再自动检查更新"
         }
         let ok = a.runModal() == .alertFirstButtonReturn
-        if a.suppressionButton?.state == .on {
+        if !ok, a.suppressionButton?.state == .on {
             update { $0.autoCheckUpdates = false }; refreshMenu()
-            log("用户勾了不再提示：关掉自动检查更新")
+            log("用户勾了不再自动检查更新：关掉自动检查更新")
         }
         log(ok ? "用户选择更新到 \(release.tag)" : "用户选择以后再说")
         return ok
@@ -2055,7 +2087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             d.removeObject(forKey: Updater.resumeLoopKey)
             log("重新启动失败：\(error.localizedDescription)")
-            showAlert("重新启动失败", "\(error.localizedDescription)\n\n新版本已经装好，下次登录时会自动用上。")
+            showAlert("重新启动没成功", "新版本已经装好，下次登录时会自动用上。")
         }
     }
 
